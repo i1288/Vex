@@ -63,14 +63,16 @@ pub struct Buffer {
     pub id: u64,
     /// Bumped on every edit, so background work can tell if it is stale.
     pub version: u64,
-    /// Problems to show: language-server results plus syntax errors on lines
-    /// the server didn't flag. Rebuilt by `merge_diagnostics`.
+    /// Problems to show: language-server results plus Vex's own checks,
+    /// without what the server covers. Rebuilt by `merge_diagnostics`.
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
-    /// From the tree-sitter syntax check, and the version it was run on.
-    pub syntax_diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    /// From Vex's own checks (syntax, names, imports), and the version they were run on.
+    pub check_diagnostics: Vec<crate::diagnostics::Diagnostic>,
     pub checked_version: Option<u64>,
     /// From the language server (type checking).
     pub lsp_diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    /// A language server has this file open: its name checks replace Vex's.
+    pub lsp_open: bool,
     /// Lines changed since the last commit, for the gutter, and the version
     /// they were worked out for.
     pub git_changes: Vec<crate::git::LineChange>,
@@ -107,9 +109,10 @@ impl Buffer {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             version: 0,
             diagnostics: Vec::new(),
-            syntax_diagnostics: Vec::new(),
+            check_diagnostics: Vec::new(),
             checked_version: None,
             lsp_diagnostics: Vec::new(),
+            lsp_open: false,
             git_changes: Vec::new(),
             git_version: None,
             undo: Vec::new(),
@@ -257,16 +260,11 @@ impl Buffer {
 
     // ---- editing -------------------------------------------------------
 
-    /// Combine syntax and language-server problems for display. A line the
-    /// server reports an error on doesn't also get the syntax error.
+    /// Combine Vex's checks and language-server problems for display. A line
+    /// the server reports an error on doesn't also get the syntax error, and
+    /// with a server running its name checks replace Vex's.
     pub fn merge_diagnostics(&mut self) {
-        use crate::diagnostics::Severity;
-        let mut all = self.lsp_diagnostics.clone();
-        let server_lines: std::collections::HashSet<usize> =
-            self.lsp_diagnostics.iter().filter(|d| d.severity == Severity::Error).map(|d| d.start.line).collect();
-        all.extend(self.syntax_diagnostics.iter().filter(|d| !server_lines.contains(&d.start.line)).cloned());
-        all.sort_by_key(|d| (d.start, d.severity));
-        self.diagnostics = all;
+        self.diagnostics = merge(&self.lsp_diagnostics, &self.check_diagnostics, self.lsp_open);
     }
 
     /// Record that the text changed.
@@ -463,4 +461,23 @@ mod tests {
         b.redo();
         assert_eq!(b.text(), "bc");
     }
+}
+
+/// See `Buffer::merge_diagnostics`; also used for files that aren't open.
+pub fn merge(
+    server: &[crate::diagnostics::Diagnostic],
+    own: &[crate::diagnostics::Diagnostic],
+    server_open: bool,
+) -> Vec<crate::diagnostics::Diagnostic> {
+    use crate::diagnostics::{Severity, Source};
+    let mut all = server.to_vec();
+    let server_lines: std::collections::HashSet<usize> =
+        server.iter().filter(|d| d.severity == Severity::Error).map(|d| d.start.line).collect();
+    all.extend(
+        own.iter()
+            .filter(|d| !server_lines.contains(&d.start.line) && !(server_open && d.source == Source::Names))
+            .cloned(),
+    );
+    all.sort_by_key(|d| (d.start, d.severity));
+    all
 }

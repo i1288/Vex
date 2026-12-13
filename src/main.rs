@@ -11,7 +11,9 @@ mod icons;
 mod keymap;
 mod keys_panel;
 mod lsp;
+mod names;
 mod palette;
+mod project;
 mod search;
 mod session;
 mod settings;
@@ -22,6 +24,7 @@ mod terminal;
 mod theme;
 mod view;
 mod vim;
+mod vim_guide;
 mod workspace;
 
 use std::path::PathBuf;

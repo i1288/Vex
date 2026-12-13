@@ -1,11 +1,8 @@
-//! Syntax checking with tree-sitter, on a background thread so typing never
-//! waits for it. Finds syntax errors (ERROR nodes) and things the parser had
-//! to assume (MISSING nodes, like a missing `;`); not type errors.
+//! Syntax checking with tree-sitter. Finds syntax errors (ERROR nodes) and
+//! things the parser had to assume (MISSING nodes, like a missing `;`); not
+//! type errors. `project` runs it on a background thread.
 
-use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender};
-
-use tree_sitter::{Language, Node, Parser, Point};
+use tree_sitter::{Language, Node, Parser, Point, Tree};
 
 use crate::buffer::Pos;
 
@@ -18,6 +15,18 @@ pub enum Severity {
     Error,
     Warning,
     Info,
+    /// Unused code: drawn faded, not listed in Problems.
+    Hint,
+}
+
+/// Which check found a problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Syntax,
+    /// Undefined or unused names, imports between files (`names`, `project`).
+    Names,
+    /// A language server.
+    Server,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,9 +36,15 @@ pub struct Diagnostic {
     pub end: Pos,
     pub message: String,
     pub severity: Severity,
+    pub source: Source,
 }
 
 impl Diagnostic {
+    /// Listed in Problems and counted (unused-code hints aren't).
+    pub fn is_problem(&self) -> bool {
+        self.severity != Severity::Hint
+    }
+
     /// Whether `p` is on this diagnostic (a point diagnostic covers one char).
     pub fn contains(&self, p: Pos) -> bool {
         let end = if self.end == self.start { Pos::new(self.start.line, self.start.col + 1) } else { self.end };
@@ -106,11 +121,19 @@ impl Grammar {
 }
 
 /// Parse `text` and list its syntax errors, in document order.
+#[cfg(test)]
 pub fn check(parser: &mut Parser, text: &str) -> Vec<Diagnostic> {
+    match parser.parse(text, None) {
+        Some(tree) => from_tree(&tree, text),
+        None => Vec::new(),
+    }
+}
+
+/// The syntax errors in a parsed file, in document order.
+pub fn from_tree(tree: &Tree, text: &str) -> Vec<Diagnostic> {
     if text.len() > MAX_BYTES {
         return Vec::new();
     }
-    let Some(tree) = parser.parse(text, None) else { return Vec::new() };
     let root = tree.root_node();
     if !root.has_error() {
         return Vec::new();
@@ -130,7 +153,7 @@ pub fn check(parser: &mut Parser, text: &str) -> Vec<Diagnostic> {
         }
         if node.is_missing() {
             let at = pos(node.start_position());
-            out.push(Diagnostic { start: at, end: at, message: missing_message(node.kind()), severity: Severity::Error });
+            out.push(Diagnostic { start: at, end: at, message: missing_message(node.kind()), severity: Severity::Error, source: Source::Syntax });
         } else if node.is_error() {
             let start = pos(node.start_position());
             let mut end = pos(node.end_position());
@@ -139,7 +162,7 @@ pub fn check(parser: &mut Parser, text: &str) -> Vec<Diagnostic> {
                 let len = lines.get(start.line).map_or(0, |l| l.chars().count());
                 end = Pos::new(start.line, len.max(start.col + 1));
             }
-            out.push(Diagnostic { start, end, message: error_message(node, text), severity: Severity::Error });
+            out.push(Diagnostic { start, end, message: error_message(node, text), severity: Severity::Error, source: Source::Syntax });
         } else if node.has_error() {
             let mut cursor = node.walk();
             let children: Vec<Node> = node.children(&mut cursor).collect();
@@ -182,65 +205,6 @@ fn error_message(node: Node, text: &str) -> String {
         "Syntax error".into()
     } else {
         format!("Syntax error: unexpected `{token}`")
-    }
-}
-
-struct Job {
-    id: u64,
-    version: u64,
-    grammar: Grammar,
-    text: String,
-}
-
-pub struct Done {
-    pub id: u64,
-    pub version: u64,
-    pub diagnostics: Vec<Diagnostic>,
-}
-
-/// Runs checks on a worker thread. Submit text whenever a file changes; only
-/// the newest submission per file is checked.
-pub struct Checker {
-    jobs: Sender<Job>,
-    results: Receiver<Done>,
-}
-
-impl Checker {
-    /// `notify` runs on the worker after results are ready (e.g. to repaint).
-    pub fn new(notify: impl Fn() + Send + 'static) -> Self {
-        let (jobs, job_rx) = mpsc::channel::<Job>();
-        let (done_tx, results) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("vex-syntax-check".into())
-            .spawn(move || {
-                let mut parsers: HashMap<Grammar, Parser> = HashMap::new();
-                while let Ok(first) = job_rx.recv() {
-                    // Skip versions that newer submissions already replaced.
-                    let mut latest = HashMap::new();
-                    latest.insert(first.id, first);
-                    while let Ok(job) = job_rx.try_recv() {
-                        latest.insert(job.id, job);
-                    }
-                    for job in latest.into_values() {
-                        let parser = parsers.entry(job.grammar).or_insert_with(|| job.grammar.parser());
-                        let diagnostics = check(parser, &job.text);
-                        if done_tx.send(Done { id: job.id, version: job.version, diagnostics }).is_err() {
-                            return;
-                        }
-                    }
-                    notify();
-                }
-            })
-            .expect("can start the syntax-check thread");
-        Self { jobs, results }
-    }
-
-    pub fn submit(&self, id: u64, version: u64, grammar: Grammar, text: String) {
-        let _ = self.jobs.send(Job { id, version, grammar, text });
-    }
-
-    pub fn results(&self) -> impl Iterator<Item = Done> + '_ {
-        self.results.try_iter()
     }
 }
 
@@ -326,24 +290,5 @@ mod tests {
         let start = std::time::Instant::now();
         let n = check(&mut parser, &broken).len();
         println!("with errors: {:?} ({n} diagnostics)", start.elapsed());
-    }
-
-    #[test]
-    fn worker_returns_only_the_latest_version() {
-        let checker = Checker::new(|| {});
-        checker.submit(7, 1, Grammar::Rust, "fn main( {".into());
-        checker.submit(7, 2, Grammar::Rust, "fn main() {}".into());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut last = None;
-        while std::time::Instant::now() < deadline {
-            for done in checker.results() {
-                last = Some((done.version, done.diagnostics.len()));
-            }
-            if last.is_some_and(|(v, _)| v == 2) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(last, Some((2, 0)));
     }
 }

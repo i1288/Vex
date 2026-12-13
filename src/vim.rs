@@ -37,6 +37,10 @@ pub enum Key {
     Enter,
     Backspace,
     Delete,
+    /// Ctrl+Backspace (Alt+Backspace on macOS): delete the word before the cursor.
+    CtrlBackspace,
+    /// Ctrl+Delete: delete the word after the cursor.
+    CtrlDelete,
     Tab,
     Left,
     Right,
@@ -344,6 +348,12 @@ fn parse(keys: &[Key]) -> Parse<Cmd> {
     let mut i = 0;
     let count = parse_count(keys, &mut i);
     let Some(k) = keys.get(i) else { return Parse::Incomplete };
+    // Ctrl+Backspace / Ctrl+Delete delete a word, as in other editors (`db` / `dw`).
+    match k {
+        Key::CtrlBackspace => return Parse::Done(Cmd::Op('d', count, Target::Motion(Motion::WordBack(false)))),
+        Key::CtrlDelete => return Parse::Done(Cmd::Op('d', count, Target::Motion(Motion::WordFwd(false)))),
+        _ => {}
+    }
     if let Key::Char(op @ ('d' | 'c' | 'y' | '>' | '<')) = k {
         let op = *op;
         i += 1;
@@ -1632,7 +1642,7 @@ impl Vim {
                     buf.delete(cur, n);
                 }
             }
-            Key::Ctrl('w') => {
+            Key::Ctrl('w') | Key::CtrlBackspace => {
                 let a = word_back(buf, cur, false);
                 let a = if a.line < cur.line { Pos::new(cur.line, 0) } else { a };
                 if a == cur && cur.col == 0 {
@@ -1640,6 +1650,28 @@ impl Vim {
                 } else {
                     buf.delete(a, cur);
                     buf.cursor = a;
+                }
+            }
+            Key::CtrlDelete => {
+                let line = &buf.lines[cur.line];
+                if cur.col >= line.len() {
+                    // At the end of a line: join the next one.
+                    if let Some(n) = buf.next_pos(cur) {
+                        buf.delete(cur, n);
+                    }
+                } else {
+                    // Spaces, then one word (or run of punctuation), on this line.
+                    let mut e = cur.col;
+                    while e < line.len() && line[e].is_whitespace() {
+                        e += 1;
+                    }
+                    if let Some(&c) = line.get(e) {
+                        let k = class(c, false);
+                        while e < line.len() && class(line[e], false) == k {
+                            e += 1;
+                        }
+                    }
+                    buf.delete(cur, Pos::new(cur.line, e));
                 }
             }
             Key::Ctrl('u') => {
@@ -1673,6 +1705,16 @@ impl Vim {
                 }
             }
             Key::Ctrl('u') => self.cmdline.clear(),
+            Key::Ctrl('w') | Key::CtrlBackspace => {
+                let kept = self.cmdline.trim_end().len();
+                self.cmdline.truncate(kept);
+                if let Some(last) = self.cmdline.chars().last() {
+                    let k = class(last, false);
+                    while self.cmdline.chars().last().is_some_and(|c| class(c, false) == k) {
+                        self.cmdline.pop();
+                    }
+                }
+            }
             Key::Up | Key::Down if self.mode == Mode::Command => {
                 if key == Key::Up {
                     self.history_idx = self.history_idx.saturating_sub(1);
@@ -1740,6 +1782,7 @@ impl Vim {
             "files" | "find" => return Some(Action::App("files")),
             "sidebar" | "explorer" | "Explore" | "Lex" => return Some(Action::App("sidebar")),
             "keybindings" | "keys" | "shortcuts" => return Some(Action::App("keybindings")),
+            "help" | "h" | "tutor" | "guide" => return Some(Action::App("vimguide")),
             "settingsfile" => return Some(Action::App("settingsfile")),
             "w" | "w!" | "write" => return Some(Action::Write(arg)),
             "wa" | "wall" => return Some(Action::WriteAll),
@@ -2047,6 +2090,49 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_backspace_and_ctrl_delete_delete_words() {
+        let (b, _) = run("let total = price", "A<c-bs><esc>");
+        assert_eq!(b.text(), "let total = ", "deletes the word before the cursor");
+        let (b, _) = run("let total = price", "A<c-bs><c-bs><c-bs><esc>");
+        assert_eq!(b.text(), "let ");
+        let (b, _) = run("a\nb", "jI<c-bs><esc>");
+        assert_eq!(b.text(), "ab", "at the start of a line it joins lines");
+        let (b, _) = run("foo  bar.baz", "I<c-del><c-del><esc>");
+        assert_eq!(b.text(), ".baz");
+        let (b, _) = run("one two three", "$<c-bs>");
+        assert_eq!(b.text(), "one two e", "normal mode: like db");
+        let (b, _) = run("one two three", "w<c-del>");
+        assert_eq!(b.text(), "one three", "normal mode: like dw");
+        let (_, v) = run("", ":%s/foo/bar<c-bs><c-bs>");
+        assert_eq!(v.cmdline, "%s/foo");
+    }
+
+    #[test]
+    fn guide_recipes_work() {
+        // Each "How do I..." recipe in the Vim guide.
+        let (b, _) = run("a\nb\nc", "3G");
+        assert_eq!(b.cursor.line, 2, "3G goes to line 3");
+        let (b, _) = run("hello world", "wviwU");
+        assert_eq!(b.text(), "hello WORLD");
+        let (b, _) = run("one\ntwo", "yyp");
+        assert_eq!(b.text(), "one\none\ntwo");
+        let (b, _) = run("one\ntwo", "ddp");
+        assert_eq!(b.text(), "two\none");
+        let (b, _) = run("say \"hi\" now", "fhci\"yo<esc>");
+        assert_eq!(b.text(), "say \"yo\" now");
+        let (b, _) = run("f(a, b)", "fadi(");
+        assert_eq!(b.text(), "f()");
+        let (b, _) = run("a\nb\n\nc", ">}");
+        assert_eq!(b.text(), "    a\n    b\n\nc");
+        let (b, _) = run("a\nb\nc", "Vj>");
+        assert_eq!(b.text(), "    a\n    b\nc");
+        let (b, _) = run("x\nx", ":%s/x/y/g<cr>");
+        assert_eq!(b.text(), "y\ny");
+        let (b, _) = run("ab\ncd", "J");
+        assert_eq!(b.text(), "ab cd");
+    }
+
+    #[test]
     fn bracket_pairs_for_highlighting() {
         let b = Buffer::from_str("f(a[1], {b})\n");
         assert_eq!(bracket_pair(&b, Pos::new(0, 1), false), Some((Pos::new(0, 1), Pos::new(0, 11))));
@@ -2073,6 +2159,8 @@ mod tests {
                         "esc" => Some(Key::Esc),
                         "cr" => Some(Key::Enter),
                         "bs" => Some(Key::Backspace),
+                        "c-bs" => Some(Key::CtrlBackspace),
+                        "c-del" => Some(Key::CtrlDelete),
                         n if n.starts_with("c-") => n.chars().nth(2).map(Key::Ctrl),
                         _ => None,
                     };

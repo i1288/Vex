@@ -16,6 +16,7 @@ enum Section {
     Files,
     Terminal,
     Keyboard,
+    Vim,
 }
 
 const SECTIONS: &[(Section, &str)] = &[
@@ -25,6 +26,7 @@ const SECTIONS: &[(Section, &str)] = &[
     (Section::Files, "Files"),
     (Section::Terminal, "Terminal"),
     (Section::Keyboard, "Keyboard"),
+    (Section::Vim, "Vim Guide"),
 ];
 
 #[derive(Default)]
@@ -34,6 +36,7 @@ pub struct Outcome {
     pub close: bool,
     pub open_keys: bool,
     pub open_init_script: bool,
+    pub open_vim_guide: bool,
     pub open_file: Option<PathBuf>,
     /// Theme files changed on disk: reload them.
     pub reload_themes: bool,
@@ -192,6 +195,19 @@ impl SettingsPage {
                     Section::Files => files(ui, &mut rows, st),
                     Section::Terminal => terminal(ui, &mut rows, st),
                     Section::Keyboard => keyboard(ui, &mut rows, st, &mut out),
+                    Section::Vim => {
+                        // Searching shows matching guide entries after the settings.
+                        if search.is_empty() || crate::vim_guide::any_match(&search) {
+                            if !search.is_empty() {
+                                ui.add_space(12.0);
+                                ui.label(RichText::new("Vim Guide").size(18.0).color(p.text_bright));
+                            }
+                            ui.add_space(4.0);
+                            crate::vim_guide::show(ui, &search, st.vim_key_positions);
+                            rows.shown += 1;
+                        }
+                        false
+                    }
                 };
             }
             if rows.shown == 0 {
@@ -438,6 +454,18 @@ fn editor(ui: &mut Ui, rows: &mut Rows, st: &mut Settings) -> bool {
         "Underline syntax errors as you type, for Rust, Python, JavaScript, TypeScript, C, C++, Go, Java, JSON, Bash, CSS, HTML, TOML and YAML. Jump between errors with ]d and [d.",
         |ui| ui.checkbox(&mut st.syntax_check, "Check syntax").changed(),
     );
+    changed |= rows.row(
+        ui,
+        "Name checking",
+        "For Python, JavaScript and TypeScript: flag names that are used but never defined, imports of modules or names that don't exist in your other files, and fade imports and variables that are never used. Works without a language server.",
+        |ui| ui.checkbox(&mut st.name_check, "Check names and imports").changed(),
+    );
+    changed |= rows.row(
+        ui,
+        "Check the whole folder",
+        "Check every Python, JavaScript and TypeScript file in the folder, not just the open ones, and list their problems in the Problems panel (Ctrl+Shift+M).",
+        |ui| ui.checkbox(&mut st.check_folder, "Check files that aren't open").changed(),
+    );
     changed |= rows.row(ui, "Breadcrumbs", "Show the file's folder path above the editor.", |ui| ui.checkbox(&mut st.breadcrumbs, "Show breadcrumbs").changed());
     changed |= rows.row(ui, "Scroll margin", "Lines kept visible above and below the cursor when scrolling.", |ui| {
         ui.add(egui::DragValue::new(&mut st.scroll_off).range(0..=20).suffix(" lines")).changed()
@@ -496,6 +524,12 @@ fn keyboard(ui: &mut Ui, rows: &mut Rows, st: &mut Settings, out: &mut Outcome) 
     rows.row(ui, "Keyboard shortcuts", "Change the keys for app commands, and add Vim mappings without writing a script.", |ui| {
         if ui.button("Open Keyboard Shortcuts").clicked() {
             out.open_keys = true;
+        }
+        false
+    });
+    rows.row(ui, "Vim guide", "How Vim's modes and commands work, every Vim key Vex understands, and recipes for everyday edits. Also :help.", |ui| {
+        if ui.button("Open the Vim Guide").clicked() {
+            out.open_vim_guide = true;
         }
         false
     });
