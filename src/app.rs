@@ -10,7 +10,7 @@ use eframe::egui::{
 
 use crate::buffer::{self, tab_size, Buffer, Pos};
 use crate::commands::{self, Command, Keybindings};
-use crate::diagnostics::{Checker, Grammar, Severity};
+use crate::diagnostics::{Diagnostic, Grammar, Severity};
 use crate::lsp;
 use crate::explorer::{self, Explorer};
 use crate::git::{self, Git, Repo};
@@ -18,6 +18,7 @@ use crate::icons::*;
 use crate::keymap::{self, MapMode, Mapping, Origin};
 use crate::keys_panel::KeysPanel;
 use crate::palette::{self as cmd_palette, Palette};
+use crate::project::{self, Project};
 use crate::search::SearchView;
 use crate::session;
 use crate::settings::{self, Settings};
@@ -33,6 +34,21 @@ const UI_SIZE: f32 = 13.0;
 const TAB_GAP: f32 = 3.0;
 const TITLE_BAR_H: f32 = 34.0;
 const TAB_RADIUS: u8 = 7;
+
+/// Problems in a file that isn't open: from Vex's checks and a language server.
+#[derive(Default)]
+struct ClosedProblems {
+    own: Vec<Diagnostic>,
+    server: Vec<Diagnostic>,
+    merged: Vec<Diagnostic>,
+}
+
+impl ClosedProblems {
+    fn update(&mut self) {
+        self.merged = buffer::merge(&self.server, &self.own, false);
+        self.merged.retain(Diagnostic::is_problem);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum PanelTab {
@@ -88,8 +104,18 @@ pub struct VexApp {
     /// Wheel movement not yet turned into whole scrollback lines.
     terminal_scroll: f32,
     logo: egui::TextureHandle,
-    /// Background syntax checker.
-    checker: Checker,
+    /// Background checks: syntax, names, imports across files.
+    checker: Project,
+    /// The options the checker was last given.
+    check_options: Option<project::Options>,
+    /// Buffers the checker knows about (to tell it when they close).
+    checked_ids: std::collections::HashSet<u64>,
+    /// Problems in files that aren't open, by file.
+    closed_problems: std::collections::BTreeMap<PathBuf, ClosedProblems>,
+    /// When the folder was last looked through for changed files.
+    folder_checked_at: f64,
+    /// Files folded in the Problems list.
+    problems_folded: std::collections::HashSet<PathBuf>,
     /// Language servers, for type checking.
     lsp: lsp::Manager,
     git: Git,
@@ -151,8 +177,14 @@ impl VexApp {
             logo,
             checker: {
                 let ctx = cc.egui_ctx.clone();
-                Checker::new(move || ctx.request_repaint())
+                let options = project::Options { syntax: true, names: true, folder: false };
+                Project::new(options, move || ctx.request_repaint())
             },
+            check_options: None,
+            checked_ids: Default::default(),
+            closed_problems: Default::default(),
+            folder_checked_at: f64::NEG_INFINITY,
+            problems_folded: Default::default(),
             lsp: {
                 let ctx = cc.egui_ctx.clone();
                 lsp::Manager::new(move || ctx.request_repaint())
@@ -288,6 +320,11 @@ impl VexApp {
         }
         if out.open_init_script {
             self.open_init_script();
+        }
+        if out.open_vim_guide {
+            if let Some(page) = &mut self.settings_page {
+                page.show_section("Vim Guide");
+            }
         }
         if let Some(path) = out.open_file {
             self.save_settings_now();
@@ -466,6 +503,12 @@ impl VexApp {
             Command::FindInFiles => self.show_search(),
             Command::ToggleTerminal => self.toggle_terminal(),
             Command::ShowProblems => self.toggle_problems(),
+            Command::VimGuide => {
+                self.open_settings_page();
+                if let Some(page) = &mut self.settings_page {
+                    page.show_section("Vim Guide");
+                }
+            }
             Command::ToggleWrap => {
                 self.settings.word_wrap = !self.settings.word_wrap;
                 self.follow_cursor = true;
@@ -782,6 +825,7 @@ impl VexApp {
                     "files" => Command::QuickOpen,
                     "sidebar" => Command::ToggleSidebar,
                     "settingsfile" => return self.open_settings(),
+                    "vimguide" => Command::VimGuide,
                     "next-diagnostic" => return self.jump_diagnostic(true),
                     "prev-diagnostic" => return self.jump_diagnostic(false),
                     _ => Command::Keybindings,
@@ -856,6 +900,7 @@ impl VexApp {
         // Coming back to the window: maybe something was committed meanwhile.
         if focused && !self.window_focused {
             self.git_checked_at = f64::NEG_INFINITY;
+            self.folder_checked_at = f64::NEG_INFINITY;
         }
         self.window_focused = focused;
         if now - self.git_checked_at >= STATUS_EVERY {
@@ -908,20 +953,60 @@ impl VexApp {
         let paused = idle >= PAUSE;
         let mut waiting = false;
 
-        // Syntax (tree-sitter).
-        let results: Vec<_> = self.checker.results().collect();
-        for done in results {
-            // A result for an older version is stale; a newer check is on its way.
-            if let Some(buf) = self.ws.buffers.iter_mut().find(|b| b.id == done.id && b.version == done.version) {
-                buf.syntax_diagnostics = done.diagnostics;
-                buf.merge_diagnostics();
+        // Vex's own checks: syntax, names and imports.
+        let options = project::Options {
+            syntax: self.settings.syntax_check,
+            names: self.settings.name_check,
+            folder: self.settings.check_folder,
+        };
+        if self.check_options != Some(options) {
+            self.checker.send(project::Job::Options(options));
+            self.check_options = Some(options);
+        }
+        // Look through the folder now and then (and when the window comes back).
+        const FOLDER_EVERY: f64 = 30.0;
+        let now = ctx.input(|i| i.time);
+        if now - self.folder_checked_at >= FOLDER_EVERY {
+            self.folder_checked_at = now;
+            self.checker.send(project::Job::Scan(self.explorer.root.clone()));
+        }
+        for done in self.checker.results().collect::<Vec<_>>() {
+            match done.target {
+                // A result for an older version is stale; a newer check is on its way.
+                project::Target::Buffer { id, version } => {
+                    if let Some(buf) = self.ws.buffers.iter_mut().find(|b| b.id == id && b.version == version) {
+                        buf.check_diagnostics = done.diagnostics;
+                        buf.merge_diagnostics();
+                    }
+                }
+                project::Target::File(path) => {
+                    if self.ws.buffers.iter().any(|b| b.path.as_deref() == Some(path.as_path())) {
+                        continue; // open: the buffer's own results count
+                    }
+                    let entry = self.closed_problems.entry(path.clone()).or_default();
+                    entry.own = done.diagnostics;
+                    entry.update();
+                    if entry.own.is_empty() && entry.server.is_empty() {
+                        self.closed_problems.remove(&path);
+                    }
+                }
             }
         }
+        let enabled = options.syntax || options.names;
+        let mut open_ids = std::collections::HashSet::new();
         for buf in &mut self.ws.buffers {
-            let grammar = Grammar::for_extension(&buf.extension()).filter(|_| self.settings.syntax_check);
+            open_ids.insert(buf.id);
+            // Opened: its problems now show on the buffer.
+            if let Some(closed) = buf.path.as_ref().and_then(|p| self.closed_problems.remove(p)) {
+                if buf.lsp_diagnostics.is_empty() && !closed.server.is_empty() {
+                    buf.lsp_diagnostics = closed.server;
+                    buf.merge_diagnostics();
+                }
+            }
+            let grammar = Grammar::for_extension(&buf.extension()).filter(|_| enabled);
             let Some(grammar) = grammar else {
-                if !buf.syntax_diagnostics.is_empty() {
-                    buf.syntax_diagnostics.clear();
+                if !buf.check_diagnostics.is_empty() {
+                    buf.check_diagnostics.clear();
                     buf.merge_diagnostics();
                 }
                 buf.checked_version = None;
@@ -936,13 +1021,28 @@ impl VexApp {
                 continue;
             }
             buf.checked_version = Some(buf.version);
-            self.checker.submit(buf.id, buf.version, grammar, buf.text());
+            self.checker.send(project::Job::Buffer {
+                id: buf.id,
+                version: buf.version,
+                path: buf.path.clone(),
+                grammar,
+                text: buf.text(),
+            });
         }
+        for id in self.checked_ids.difference(&open_ids) {
+            self.checker.send(project::Job::Closed { id: *id });
+        }
+        self.checked_ids = open_ids;
 
         // Types (language servers).
         if self.settings.type_check {
             let root = self.explorer.root.clone();
-            for buf in &self.ws.buffers {
+            for buf in &mut self.ws.buffers {
+                let lsp_open = self.lsp.is_open(buf.id);
+                if buf.lsp_open != lsp_open {
+                    buf.lsp_open = lsp_open;
+                    buf.merge_diagnostics();
+                }
                 let (Some(path), Some(lang)) = (&buf.path, lsp::language_for(&buf.extension())) else { continue };
                 if !paused && self.lsp.is_open(buf.id) {
                     waiting |= self.lsp.is_stale(buf.id, buf.version);
@@ -958,11 +1058,24 @@ impl VexApp {
                 match event {
                     lsp::Event::Diagnostics { path, diagnostics } => {
                         let path = path.canonicalize().unwrap_or(path);
-                        let Some(buf) = self.ws.buffers.iter_mut().find(|b| b.path.as_deref() == Some(path.as_path())) else {
-                            continue;
-                        };
-                        buf.lsp_diagnostics = diagnostics.iter().map(|d| d.to_diagnostic(&buf.lines)).collect();
-                        buf.merge_diagnostics();
+                        match self.ws.buffers.iter_mut().find(|b| b.path.as_deref() == Some(path.as_path())) {
+                            Some(buf) => {
+                                buf.lsp_diagnostics = diagnostics.iter().map(|d| d.to_diagnostic(&buf.lines)).collect();
+                                buf.merge_diagnostics();
+                            }
+                            // A file that isn't open (servers like rust-analyzer check them all).
+                            None => {
+                                let lines: Vec<Vec<char>> = std::fs::read_to_string(&path)
+                                    .map(|t| t.split('\n').map(|l| l.chars().collect()).collect())
+                                    .unwrap_or_default();
+                                let entry = self.closed_problems.entry(path.clone()).or_default();
+                                entry.server = diagnostics.iter().map(|d| d.to_diagnostic(&lines)).collect();
+                                entry.update();
+                                if entry.own.is_empty() && entry.server.is_empty() {
+                                    self.closed_problems.remove(&path);
+                                }
+                            }
+                        }
                     }
                     lsp::Event::Progress { server, text } => match text {
                         Some(t) => {
@@ -978,13 +1091,22 @@ impl VexApp {
                     }
                 }
             }
-        } else if !self.lsp.running().is_empty() || self.ws.buffers.iter().any(|b| !b.lsp_diagnostics.is_empty()) {
+        } else if !self.lsp.running().is_empty()
+            || self.ws.buffers.iter().any(|b| !b.lsp_diagnostics.is_empty())
+            || self.closed_problems.values().any(|c| !c.server.is_empty())
+        {
             self.lsp.shutdown_all();
             self.lsp_progress.clear();
             for buf in &mut self.ws.buffers {
                 buf.lsp_diagnostics.clear();
+                buf.lsp_open = false;
                 buf.merge_diagnostics();
             }
+            for c in self.closed_problems.values_mut() {
+                c.server.clear();
+                c.update();
+            }
+            self.closed_problems.retain(|_, c| !c.own.is_empty());
         }
         if waiting {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((PAUSE - idle).max(0.01)));
@@ -996,13 +1118,14 @@ impl VexApp {
         let Some(b) = self.ws.current() else { return };
         let buf = &mut self.ws.buffers[b];
         let cur = buf.cursor;
+        let mut problems = buf.diagnostics.iter().filter(|d| d.is_problem());
         let target = if forward {
-            buf.diagnostics.iter().find(|d| d.start > cur).or(buf.diagnostics.first())
+            problems.clone().find(|d| d.start > cur).or(problems.next())
         } else {
-            buf.diagnostics.iter().rev().find(|d| d.start < cur).or(buf.diagnostics.last())
+            problems.clone().rev().find(|d| d.start < cur).or(problems.last())
         };
         let Some(start) = target.map(|d| d.start) else {
-            self.info("No syntax errors");
+            self.info("No problems in this file");
             return;
         };
         buf.cursor = start;
@@ -1149,9 +1272,11 @@ impl VexApp {
                     }
                     let key = if positional && modifiers.ctrl { physical_key.unwrap_or(key) } else { key };
                     // Vim's Ctrl keys use the real Ctrl key (on macOS, Cmd is for app shortcuts).
-                    let k = if modifiers.ctrl {
+                    let k = if modifiers.ctrl || (modifiers.alt && matches!(key, EKey::Backspace | EKey::Delete)) {
                         match key {
                             EKey::OpenBracket => Some(Key::Esc),
+                            EKey::Backspace => Some(Key::CtrlBackspace),
+                            EKey::Delete => Some(Key::CtrlDelete),
                             _ => {
                                 let mut name = key.name().chars();
                                 match (name.next(), name.next()) {
@@ -1506,6 +1631,21 @@ impl VexApp {
         let active_path = self.ws.current_buf().and_then(|b| b.path.clone());
         let mut clicked: Option<(PathBuf, bool)> = None;
         let rows = self.explorer.rows();
+        // Files with problems, and the folders they're in (worst first).
+        let mut problems: std::collections::HashMap<&Path, (Severity, usize)> = Default::default();
+        let mut folders: std::collections::HashMap<&Path, Severity> = Default::default();
+        for (path, _, diags) in self.problem_files() {
+            let Some(path) = path else { continue };
+            let worst = diags.iter().map(|d| d.severity).min().unwrap_or(Severity::Info);
+            if worst > Severity::Warning {
+                continue;
+            }
+            problems.insert(path, (worst, diags.iter().filter(|d| d.severity == worst).count()));
+            for dir in path.ancestors().skip(1).take_while(|d| d.starts_with(&self.explorer.root)) {
+                let e = folders.entry(dir).or_insert(worst);
+                *e = (*e).min(worst);
+            }
+        }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for row in &rows {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
@@ -1536,12 +1676,29 @@ impl VexApp {
                 let status = self.repo.as_ref().and_then(|repo| {
                     if row.entry.is_dir { repo.folders.get(&row.entry.path) } else { repo.files.get(&row.entry.path) }.copied()
                 });
-                let color = match status {
-                    Some(st) => theme::git_color(&p, st),
-                    None if is_active => p.text_bright,
-                    None => p.text_ui,
+                let problem = if row.entry.is_dir {
+                    folders.get(row.entry.path.as_path()).map(|s| (*s, 0))
+                } else {
+                    problems.get(row.entry.path.as_path()).copied()
+                };
+                let color = match (problem, status) {
+                    (Some((sev, _)), _) => theme::severity_color(&p, sev),
+                    (None, Some(st)) => theme::git_color(&p, st),
+                    (None, None) if is_active => p.text_bright,
+                    (None, None) => p.text_ui,
                 };
                 let mut name_right = r.right() - 10.0;
+                // Problems: a count for a file, like VS Code ("2"), left of the git letter.
+                let mut badge_x = r.right() - 18.0;
+                if status.is_some() {
+                    badge_x -= 16.0;
+                }
+                if let Some((sev, n)) = problem.filter(|_| !row.entry.is_dir) {
+                    let label = if n > 9 { "9+".to_string() } else { n.to_string() };
+                    let c = theme::severity_color(&p, sev);
+                    let g = painter.text(pos2(badge_x + 4.0, r.center().y), Align2::RIGHT_CENTER, label, FontId::proportional(12.0), c);
+                    name_right = g.left() - 6.0;
+                }
                 if let Some(st) = status {
                     let c = theme::git_color(&p, st);
                     if row.entry.is_dir {
@@ -1549,6 +1706,10 @@ impl VexApp {
                     } else {
                         painter.text(pos2(r.right() - 18.0, r.center().y), Align2::CENTER_CENTER, st.letter(), FontId::proportional(12.0), c);
                     }
+                    name_right = name_right.min(r.right() - 30.0);
+                }
+                if let (Some((sev, _)), None, true) = (problem, status, row.entry.is_dir) {
+                    painter.circle_filled(pos2(r.right() - 18.0, r.center().y), 3.0, theme::severity_color(&p, sev).gamma_multiply(0.8));
                     name_right = r.right() - 30.0;
                 }
                 let name = painter.layout_no_wrap(row.entry.name.clone(), FontId::proportional(UI_SIZE), color);
@@ -1585,10 +1746,10 @@ impl VexApp {
             };
             let color = if b.diagnostics.iter().any(|d| d.severity == Severity::Error) {
                 p.error
-            } else if b.diagnostics.is_empty() {
-                color
-            } else {
+            } else if b.diagnostics.iter().any(|d| d.severity == Severity::Warning) {
                 p.warning
+            } else {
+                color
             };
             let name = galley(ui.ctx(), b.name(), UI_SIZE, color);
             let w = 12.0 + 16.0 + 4.0 + name.size().x + 8.0 + 20.0 + 6.0;
@@ -1750,17 +1911,15 @@ impl VexApp {
             x = r.right() + 14.0;
         }
         // Syntax errors: a count to click (next error), and the message for the cursor's line.
-        let (errors, warnings, cursor_problem) = match self.ws.current_buf() {
-            Some(b) => (
-                b.diagnostics.iter().filter(|d| d.severity == Severity::Error).count(),
-                b.diagnostics.iter().filter(|d| d.severity != Severity::Error).count(),
-                b.diagnostics
+        let (errors, warnings) = self.problem_counts();
+        let cursor_problem = match self.ws.current_buf() {
+            Some(b) => b
+                .diagnostics
                     .iter()
                     .find(|d| d.contains(b.cursor))
                     .or_else(|| b.diagnostics.iter().find(|d| d.start.line == b.cursor.line))
-                    .map(|d| (d.message.lines().next().unwrap_or("").to_string(), d.severity)),
-            ),
-            None => (0, 0, None),
+                .map(|d| (d.message.lines().next().unwrap_or("").to_string(), d.severity)),
+            None => None,
         };
         if errors + warnings > 0 {
             let p = theme::p();
@@ -1930,31 +2089,71 @@ impl VexApp {
 
     // ---- bottom panel ----------------------------------------------------
 
-    /// Every problem in the open files, by file; clicking one goes there.
+    /// Errors and warnings in open files and (with folder checking) the rest.
+    fn problem_counts(&self) -> (usize, usize) {
+        let open = self.ws.buffers.iter().flat_map(|b| &b.diagnostics);
+        let closed = self.closed_problems.values().flat_map(|c| &c.merged);
+        open.chain(closed).filter(|d| d.is_problem()).fold((0, 0), |(e, w), d| {
+            if d.severity == Severity::Error { (e + 1, w) } else { (e, w + 1) }
+        })
+    }
+
+    /// Files with problems: (path, name, problems), open files and others,
+    /// sorted by path.
+    fn problem_files(&self) -> Vec<(Option<&Path>, String, Vec<&Diagnostic>)> {
+        let mut files: Vec<(Option<&Path>, String, Vec<&Diagnostic>)> = self
+            .ws
+            .buffers
+            .iter()
+            .map(|b| (b.path.as_deref(), b.name(), b.diagnostics.iter().filter(|d| d.is_problem()).collect::<Vec<_>>()))
+            .chain(self.closed_problems.iter().map(|(path, c)| {
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                (Some(path.as_path()), name, c.merged.iter().collect())
+            }))
+            .filter(|(_, _, d)| !d.is_empty())
+            .collect();
+        let root = &self.explorer.root;
+        files.sort_by(|a, b| {
+            let key = |f: &(Option<&Path>, String, Vec<&Diagnostic>)| f.0.map(|p| p.strip_prefix(root).unwrap_or(p).to_path_buf());
+            key(a).cmp(&key(b)).then_with(|| a.1.cmp(&b.1))
+        });
+        files
+    }
+
+    /// Every problem, by file; clicking one goes there, clicking a file
+    /// folds it.
     fn problems_list(&mut self, ui: &mut Ui, body: Rect) {
         let p = theme::p();
-        // Rows: a file header, then its problems.
-        let mut files: Vec<usize> = (0..self.ws.buffers.len()).filter(|&b| !self.ws.buffers[b].diagnostics.is_empty()).collect();
-        files.sort_by_key(|&b| self.ws.buffers[b].name());
-        let rows: Vec<(usize, Option<usize>)> = files
-            .iter()
-            .flat_map(|&b| std::iter::once((b, None)).chain((0..self.ws.buffers[b].diagnostics.len()).map(move |d| (b, Some(d)))))
-            .collect();
+        let files = self.problem_files();
+        // Rows: a file header, then its problems (unless folded).
+        let mut rows: Vec<(usize, Option<usize>)> = Vec::new();
+        for (f, (path, _, diags)) in files.iter().enumerate() {
+            rows.push((f, None));
+            if !path.is_some_and(|p| self.problems_folded.contains(p)) {
+                rows.extend((0..diags.len()).map(|d| (f, Some(d))));
+            }
+        }
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body.shrink2(vec2(8.0, 2.0))));
         if rows.is_empty() {
             child.add_space(8.0);
             child.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(egui::RichText::new("No problems have been detected in the open files.").size(12.5).color(p.text_muted));
+                let text = if self.settings.check_folder {
+                    "No problems have been detected in the folder."
+                } else {
+                    "No problems have been detected in the open files."
+                };
+                ui.label(egui::RichText::new(text).size(12.5).color(p.text_muted));
             });
             return;
         }
         let mut jump = None;
+        let mut fold = None;
         const ROW_H: f32 = 22.0;
         egui::ScrollArea::vertical().id_salt("problems").auto_shrink(false).show_rows(&mut child, ROW_H, rows.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for &(b, d) in &rows[range] {
-                let buf = &self.ws.buffers[b];
+            for &(f, d) in &rows[range] {
+                let (path, name, diags) = &files[f];
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
                 let painter = ui.painter();
                 if resp.hovered() {
@@ -1963,31 +2162,34 @@ impl VexApp {
                 let y = r.center().y;
                 match d {
                     None => {
-                        let name = buf.name();
-                        draw_chevron(painter, pos2(r.left() + 10.0, y), true, p.text_muted);
-                        draw_file_icon(painter, pos2(r.left() + 26.0, y), theme::file_color(&name));
-                        let nr = painter.text(pos2(r.left() + 38.0, y), Align2::LEFT_CENTER, &name, FontId::proportional(13.0), p.text_bright);
+                        let folded = path.is_some_and(|p| self.problems_folded.contains(p));
+                        draw_chevron(painter, pos2(r.left() + 10.0, y), !folded, p.text_muted);
+                        draw_file_icon(painter, pos2(r.left() + 26.0, y), theme::file_color(name));
+                        let nr = painter.text(pos2(r.left() + 38.0, y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), p.text_bright);
                         let mut x = nr.right() + 8.0;
-                        if let Some(dir) = buf.path.as_ref().and_then(|p| p.parent()) {
+                        if let Some(dir) = path.and_then(|p| p.parent()) {
                             let dir = dir.strip_prefix(&self.explorer.root).unwrap_or(dir);
                             if !dir.as_os_str().is_empty() {
                                 let dr = painter.text(pos2(x, y), Align2::LEFT_CENTER, dir.display(), FontId::proportional(12.0), p.text_muted);
                                 x = dr.right() + 8.0;
                             }
                         }
-                        let g = painter.layout_no_wrap(buf.diagnostics.len().to_string(), FontId::proportional(10.5), p.text_bright);
+                        let g = painter.layout_no_wrap(diags.len().to_string(), FontId::proportional(10.5), p.text_bright);
                         let pill = Rect::from_min_size(pos2(x, y - 8.0), vec2((g.size().x + 10.0).max(16.0), 16.0));
                         painter.rect_filled(pill, CornerRadius::same(8), p.input_bg);
                         painter.galley(pill.center() - g.size() / 2.0, g, p.text_bright);
+                        if resp.clicked() {
+                            fold = path.map(Path::to_path_buf);
+                        }
                     }
                     Some(i) => {
-                        let diag = &buf.diagnostics[i];
+                        let diag = diags[i];
                         let c = pos2(r.left() + 40.0, y);
                         let color = theme::severity_color(&p, diag.severity);
                         match diag.severity {
                             Severity::Error => draw_error_icon(painter, c, color),
                             Severity::Warning => draw_warning_icon(painter, c, color),
-                            Severity::Info => draw_info_icon(painter, c, color),
+                            _ => draw_info_icon(painter, c, color),
                         }
                         let msg = diag.message.lines().next().unwrap_or("");
                         let where_ = format!("[Ln {}, Col {}]", diag.start.line + 1, diag.start.col + 1);
@@ -2006,17 +2208,21 @@ impl VexApp {
                             resp
                         };
                         if resp.clicked() {
-                            jump = Some((buf.path.clone(), diag.start));
+                            jump = Some((path.map(Path::to_path_buf), diag.start));
                         }
                     }
                 }
             }
         });
+        if let Some(path) = fold {
+            if !self.problems_folded.remove(&path) {
+                self.problems_folded.insert(path);
+            }
+        }
         if let Some((Some(path), pos)) = jump {
             self.open_at(&path, pos.line, pos.col);
         }
     }
-
 
     fn terminal_panel(&mut self, ui: &mut Ui) {
         let rect = ui.max_rect();
@@ -2028,9 +2234,7 @@ impl VexApp {
 
         // Header: the PROBLEMS and TERMINAL tabs, then the panel's buttons.
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), 35.0));
-        let (errors, warnings) = self.ws.buffers.iter().flat_map(|b| &b.diagnostics).fold((0, 0), |(e, w), d| {
-            if d.severity == Severity::Error { (e + 1, w) } else { (e, w + 1) }
-        });
+        let (errors, warnings) = self.problem_counts();
         let mut x = header.left() + 20.0;
         let mut switch = None;
         for (tab, label) in [(PanelTab::Problems, "PROBLEMS"), (PanelTab::Terminal, "TERMINAL")] {
@@ -2464,6 +2668,7 @@ fn draw_welcome(p: &Painter, rect: Rect, logo: &egui::TextureHandle, keys: &Keyb
         ("Toggle Sidebar", keys.label(Command::ToggleSidebar)),
         ("Terminal", keys.label(Command::ToggleTerminal)),
         ("Keyboard Shortcuts", keys.label(Command::Keybindings)),
+        ("Vim Guide", ":help".into()),
         ("Save", format!(":w  /  {}", keys.label(Command::Save))),
     ];
     for (i, (label, keys)) in rows.iter().enumerate() {

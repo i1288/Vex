@@ -32,6 +32,8 @@ cargo run --release -- file.rs   # open a file (its folder becomes the workspace
 
 The status bar badge shows the current mode: **NORMAL**, **INSERT**, **VISUAL** / **V-LINE**, **COMMAND**.
 
+New to Vim? `:help` (or Settings → Vim Guide, or "Help: Vim Guide" in the command palette) opens a guide: how the modes work, every key Vex understands, and recipes like "change the text in quotes" (`ci"`) or "type at the end of the line" (`A`). The settings search box searches it too.
+
 | Normal mode | |
 |---|---|
 | `h j k l`, arrows | move |
@@ -53,6 +55,7 @@ The status bar badge shows the current mode: **NORMAL**, **INSERT**, **VISUAL** 
 | `v V` | visual / visual line |
 | `gt gT` | next / previous tab |
 | `]d` `[d` | next / previous error or warning |
+| `Ctrl+Backspace` `Ctrl+Delete` | delete the word before / after the cursor (also in Insert mode and the `:` line; `Alt` on macOS) |
 | `Ctrl-w h/l` `Ctrl-w w` | focus pane left / right / next |
 | `Ctrl-w v` `Ctrl-w q` `Ctrl-w o` | split / close / keep only this pane |
 | counts | `3dw`, `5j`, `2dd` … |
@@ -115,7 +118,7 @@ Status refreshes every few seconds, after saving, and when you come back to the 
 
 ## Problems
 
-The bottom panel has a **Problems** tab next to the terminal, listing every syntax and type error in the open files, grouped by file. Click one to go to it. Open it with `Ctrl+Shift+M` or by clicking the error count in the status bar.
+The bottom panel has a **Problems** tab next to the terminal, listing every error and warning, grouped by file. Click one to go to it, or click a file to fold it. Open it with `Ctrl+Shift+M` or by clicking the error count in the status bar. It covers the open files and, with folder checking (below), every Python, JavaScript and TypeScript file in the folder. The explorer marks files with problems in red or yellow with a count, and the folders they're in with a dot.
 
 ## Sessions
 
@@ -131,6 +134,19 @@ Vex underlines syntax errors as you type in **Rust, Python, JavaScript, TypeScri
 - Turn it off in Settings → Editor → Syntax checking, with `syntax_check = false`, or with `:set nosyntaxcheck`.
 
 It catches syntax mistakes: unclosed brackets, stray tokens, missing `;`, broken JSON.
+
+### Names and imports (Python, JavaScript, TypeScript)
+
+Without any language server, Vex also checks names in Python, JavaScript and TypeScript:
+
+- **Names that aren't defined**: a typo like `print(mesage)` gets a squiggle, "`mesage` is not defined". Built-ins, browser and Node globals and test-runner globals (`describe`, `it`, `expect`) are known. In JavaScript, `/* global $ */` declares extra ones.
+- **Unused imports and variables** are drawn faded, like VS Code. Hover to see why. They aren't counted as problems.
+- **Imports across files**: `from app.models import save_users` when `app/models.py` has no `save_users`, `import { perimeter } from './util'` when `util.ts` doesn't export it, a module that doesn't exist (`Cannot find module './canvas'`), and `models.find_user` when `models` has no `find_user`. Changing a file updates the files that import it, even before you save.
+- **Plain scripts share names**: in a folder of `<script>` files, a function one file defines isn't flagged where another uses it.
+
+**Folder checking** runs the checks on every Python, JavaScript and TypeScript file in the folder, open or not, so the Problems panel shows the whole project (about a second for 2,000 files, on a background thread). It skips `node_modules`, virtual environments, build output, minified and generated files, and looks again when the window comes back into focus.
+
+Scopes are read leniently, so it doesn't cry wolf: a function used before it's defined is fine, imports inside `try` aren't checked, and modules that create names at run time (`globals().update(...)`, `exec`) aren't checked for undefined names. When a language server is running for the file (pyright, typescript-language-server), its checks are used instead. Turn these off in Settings → Editor → Name checking (`name_check = false`, `:set nonamecheck`) and Check the whole folder (`check_folder = false`, `:set nocheckfolder`).
 
 ### Type checking (language servers)
 
@@ -236,7 +252,9 @@ src/
   vim.rs       modal editing engine (GUI-independent, unit tested)
   buffer.rs    text buffer, file I/O, undo/redo
   syntax.rs    keyword-based syntax highlighting
-  diagnostics.rs  tree-sitter syntax checking on a background thread
+  diagnostics.rs  tree-sitter syntax checking
+  names.rs     undefined and unused names, and what each file imports and exports
+  project.rs   checks every file in the folder on a background thread, imports across files
   lsp.rs       language server client for type checking
   explorer.rs  file tree and fuzzy file finder
   search.rs    search in files (the Search view), on a background thread
@@ -249,6 +267,7 @@ src/
   keymap.rs    vim key notation and mapping table
   commands.rs  app commands and configurable shortcuts
   keys_panel.rs  the Keyboard Shortcuts panel
+  vim_guide.rs the Vim guide (:help)
   theme.rs     built-in themes, theme files, color overrides, fonts
   snapshot.rs  dev aid: VEX_SNAPSHOT=out.png VEX_KEYS='…' saves a screenshot
                (on Wayland, run it with WAYLAND_DISPLAY unset)

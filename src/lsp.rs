@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use serde_json::{json, Value};
 
 use crate::buffer::Pos;
-use crate::diagnostics::{Diagnostic, Severity};
+use crate::diagnostics::{Diagnostic, Severity, Source};
 
 /// A language a server can handle: its LSP language id, the server it
 /// belongs to (one server per key), and commands to try, in order.
@@ -166,7 +166,7 @@ impl RawDiagnostic {
             let line = lines.get(l).map_or(&[][..], |v| v.as_slice());
             Pos::new(l, utf16_to_col(line, c))
         };
-        Diagnostic { start: pos(self.start), end: pos(self.end), message: self.message.clone(), severity: self.severity }
+        Diagnostic { start: pos(self.start), end: pos(self.end), message: self.message.clone(), severity: self.severity, source: Source::Server }
     }
 }
 
@@ -461,11 +461,15 @@ impl Manager {
 
 fn raw_diagnostic(d: &Value) -> Option<RawDiagnostic> {
     let at = |p: &Value| Some((p["line"].as_u64()? as usize, p["character"].as_u64()? as usize));
+    // Tag 1: unnecessary (unused) code, drawn faded.
+    let unnecessary = d["tags"].as_array().is_some_and(|t| t.iter().any(|t| t.as_u64() == Some(1)));
     let severity = match d["severity"].as_u64().unwrap_or(1) {
         1 => Severity::Error,
         2 => Severity::Warning,
+        3 if unnecessary => Severity::Hint,
         3 => Severity::Info,
-        _ => return None, // hints (unused code etc.) are left out
+        _ if unnecessary => Severity::Hint,
+        _ => return None, // other hints are left out
     };
     let mut message = d["message"].as_str()?.to_string();
     let code = d["code"].as_str().map(String::from).or_else(|| d["code"].as_i64().map(|c| c.to_string()));

@@ -38,6 +38,7 @@ pub enum Command {
     Keybindings,
     FindInFiles,
     ShowProblems,
+    VimGuide,
     FocusPane(u8),
 }
 
@@ -80,6 +81,7 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(Command::ZoomReset, "zoom_reset", "Reset Zoom", &["Cmd+0"], true),
     info(Command::OpenSettings, "open_settings", "Settings", &["Cmd+,"], true),
     info(Command::Keybindings, "keyboard_shortcuts", "Keyboard Shortcuts", &["Cmd+K"], true),
+    info(Command::VimGuide, "vim_guide", "Help: Vim Guide", &[], true),
     info(Command::FocusPane(1), "focus_pane_1", "Focus Pane 1", &["Cmd+1"], true),
     info(Command::FocusPane(2), "focus_pane_2", "Focus Pane 2", &["Cmd+2"], true),
     info(Command::FocusPane(3), "focus_pane_3", "Focus Pane 3", &["Cmd+3"], true),

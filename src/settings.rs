@@ -47,6 +47,11 @@ pub struct Settings {
     pub syntax_check: bool,
     /// Run language servers for type checking.
     pub type_check: bool,
+    /// Flag names that aren't defined, unused imports and variables, and
+    /// imports another file doesn't provide (Python, JavaScript, TypeScript).
+    pub name_check: bool,
+    /// Check every file in the folder, not just the open ones.
+    pub check_folder: bool,
     // Keyboard
     /// Vim commands follow key positions (as on QWERTY), for other keyboard layouts.
     pub vim_key_positions: bool,
@@ -96,6 +101,8 @@ impl Default for Settings {
             scroll_off: 4,
             syntax_check: true,
             type_check: true,
+            name_check: true,
+            check_folder: true,
             vim_key_positions: false,
             auto_save: false,
             auto_save_delay_ms: 1000,
@@ -229,6 +236,8 @@ impl Settings {
             ("Lines kept visible above and below the cursor", format!("scroll_off = {}", self.scroll_off)),
             ("Underline syntax errors as you type (Rust, Python, JS/TS, C/C++, Go, Java, JSON, Bash, CSS, HTML, TOML, YAML)", format!("syntax_check = {}", b(self.syntax_check))),
             ("Type checking with language servers (rust-analyzer, pyright, clangd, gopls, ...) when installed", format!("type_check = {}", b(self.type_check))),
+            ("Flag undefined names, unused imports and variables, and imports other files don't provide (Python, JS, TS)", format!("name_check = {}", b(self.name_check))),
+            ("Check every Python/JS/TS file in the folder, not just open ones (shown in Problems)", format!("check_folder = {}", b(self.check_folder))),
         ];
         flush(&mut out, &mut lines);
         out.push_str("\n# ---- Keyboard ----\n");
@@ -339,6 +348,8 @@ impl Settings {
             "breadcrumbs" => &mut self.breadcrumbs,
             "syntaxcheck" => &mut self.syntax_check,
             "typecheck" => &mut self.type_check,
+            "namecheck" => &mut self.name_check,
+            "checkfolder" => &mut self.check_folder,
             "autosave" => &mut self.auto_save,
             "physicalkeys" | "pk" => &mut self.vim_key_positions,
             _ => return None,

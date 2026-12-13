@@ -94,6 +94,7 @@ fn parse_keys(s: &str) -> Vec<Event> {
                     "esc" => Some(key_event(Key::Escape, Modifiers::NONE)),
                     "cr" => Some(key_event(Key::Enter, Modifiers::NONE)),
                     "bs" => Some(key_event(Key::Backspace, Modifiers::NONE)),
+                    "c-bs" => Some(key_event(Key::Backspace, if cfg!(target_os = "macos") { Modifiers::ALT } else { Modifiers::COMMAND | Modifiers::CTRL })),
                     "tab" => Some(key_event(Key::Tab, Modifiers::NONE)),
                     "down" => Some(key_event(Key::ArrowDown, Modifiers::NONE)),
                     // <phys:J:n>: the key at QWERTY position J, typing "n" (as on Colemak).

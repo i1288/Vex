@@ -665,6 +665,7 @@ pub fn severity_color(p: &Palette, s: crate::diagnostics::Severity) -> Color32 {
         crate::diagnostics::Severity::Error => p.error,
         crate::diagnostics::Severity::Warning => p.warning,
         crate::diagnostics::Severity::Info => p.accent,
+        crate::diagnostics::Severity::Hint => p.text_muted,
     }
 }
 
